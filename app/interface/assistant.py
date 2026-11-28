@@ -4,11 +4,13 @@ import re
 import time
 
 from .commands import CommandHandler
+from ..auth.profiles import UserProfiles
 from ..auth.service import AuthService
 from ..cognition.thought_processor import ThoughtProcessor
 from ..dialogue.qa_matcher import QAMatcher
 from ..dialogue.router import ResponseRouter
 from ..knowledge.facts import FactsStore
+from ..knowledge.persona import PersonaStore
 from ..memory.context import ContextMemory
 from ..memory.models import MemoryEvent, MemoryEventType
 from ..memory.retriever import MemoryRetriever
@@ -117,23 +119,26 @@ class Assistant:
 
         self.config = config
 
-        # Сессия (AuthService создаём после загрузки known_users)
+        # Сессия
         self.session_authenticated = False
         self.pending_login: dict | None = None
         self.pending_delete: dict | None = None
+        self.pending_auth = False
         self.auth: AuthService | None = None
+        self.profiles: UserProfiles | None = None
 
         # Система ролей
         self.user_role: str = 'user'
         self.creator_name: str | None = None
         self.owner_name: str | None = None
 
-        # Пользовательские данные
+        # Пользовательские данные, учётки и связи
         self.user_statuses: dict[str, str] = {}
         self.relationships: dict[str, dict[str, str]] = {}
         self.known_users: dict[str, dict] = {}
 
         # Личность и имена создателя
+        self.persona_store: PersonaStore | None = None
         self.persona: dict = {}
         self.creator_aliases: list[str] = []
         self.preferred_name: str | None = None
@@ -146,7 +151,6 @@ class Assistant:
         self.messages_since_last_train = 0
 
         # Секрет создателя
-        self.pending_auth = False
         self.creator_secret = 'Свет лишь слепит глаза'
         self.creator_secret_hint = 'Только во Тьме настанет прозрение'
 
@@ -177,6 +181,9 @@ class Assistant:
 
         # Загрузка данных (statuses, known_users, модель)
         self._load_data()
+
+        # Профили
+        self.profiles = UserProfiles(self)
 
         # Auth только после known_users / creator_name
         self.auth = AuthService(self)
@@ -306,44 +313,26 @@ class Assistant:
         """
         Загрузка пользовательских данных и модели.
         """
-
-        debug_logger.debug("Загрузка сохранённых данных")
+        debug_logger.debug('Загрузка сохранённых данных')
 
         self._load_user_statuses()
-        self._load_persona()
+
+        self.persona_store = PersonaStore('data/persona.json')
+        self.persona = self.persona_store.load()
+
+        if not self.creator_aliases:
+            self.creator_aliases = list(self.persona_store.creator_aliases())
+        if not self.preferred_name:
+            self.preferred_name = (
+                    self.persona_store.address_creator_as()
+                    or self.creator_name
+            )
+
         self._load_relationships()
         self._load_qa_pairs()
         self.facts_store = FactsStore('data/facts.json')
-
         self.qa_matcher = QAMatcher(self.qa_pairs)
-
         self.load_model()
-
-
-    def _load_persona(self) -> None:
-        """
-        Загрузка persona.json (алиасы и обращение к создателю).
-        """
-
-        path = 'data/persona.json'
-        if not os.path.exists(path):
-            self.persona = {}
-            debug_logger.debug('persona.json не найден')
-            return
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            self.persona = data if isinstance(data, dict) else {}
-            aliases = self.persona.get('creator_aliases') or []
-            if aliases and not self.creator_aliases:
-                self.creator_aliases = list(aliases)
-            pref = self.persona.get('address_creator_as')
-            if pref and not self.preferred_name:
-                self.preferred_name = pref
-            debug_logger.debug('persona загружена')
-        except (json.JSONDecodeError, IOError) as e:
-            error_logger.error(f'Ошибка загрузки persona: {e}')
-            self.persona = {}
 
 
     def load_model(self) -> None:
@@ -468,30 +457,7 @@ class Assistant:
         Все имена создателя (канон + алиасы), в нижнем регистре.
         """
 
-        names: set[str] = set()
-
-        for src in (
-                self.creator_name,
-                getattr(self, 'creator_aliases', None) or [],
-                (self.persona or {}).get('creator'),
-                (self.persona or {}).get('creator_aliases') or [],
-        ):
-            if isinstance(src, str) and src.strip():
-                names.add(src.strip().lower())
-            elif isinstance(src, (list, tuple)):
-                for x in src:
-                    if x and str(x).strip():
-                        names.add(str(x).strip().lower())
-
-        for uname, info in (self.known_users or {}).items():
-            status = (info or {}).get('status') or self.user_statuses.get(uname)
-            if status == 'creator':
-                names.add(uname.lower())
-                for a in (info or {}).get('aliases') or []:
-                    if a:
-                        names.add(str(a).strip().lower())
-
-        return names
+        return self.profiles.creator_names()
 
 
     def address_name(self) -> str:
@@ -499,15 +465,14 @@ class Assistant:
         Обращение к текущему собеседнику.
         """
 
-        name = self.current_speaker or self.user_name
-        if not name:
-            return self.canonical_creator_name()
-
-        if self.user_role == 'creator' or self.is_creator_name(name):
-            return self.preferred_name or name
-
-        rec = self.known_users.get(name) or {}
-        return rec.get('preferred_name') or name
+        if self.profiles is not None:
+            return self.profiles.address_name()
+        return (
+                self.preferred_name
+                or self.current_speaker
+                or self.creator_name
+                or 'Создатель'
+        )
 
 
     def _handle_add_creator_alias(self, text: str, lang: str) -> str | None:
@@ -515,42 +480,7 @@ class Assistant:
         «Зови меня X» для создателя.
         """
 
-        if self.user_role != 'creator' and not self.is_creator_name(self.current_speaker):
-            return None
-
-        low = text.lower().strip()
-        m = re.search(
-            r'(?:зови\s+меня|называй\s+меня|мне\s+можно\s+звать|'
-            r'меня\s+также\s+зовут|меня\s+ещё\s+зовут|меня\s+еще\s+зовут)\s+'
-            r'([A-Za-zА-ЯЁа-яё]{2,40})',
-            low,
-            re.IGNORECASE,
-        )
-        if not m:
-            return None
-
-        alias = m.group(1).strip()
-
-        if alias.isascii():
-            alias = alias[:1].upper() + alias[1:]
-        else:
-            alias = alias.capitalize()
-
-        if alias.lower() in {'создатель', 'друг', 'пожалуйста', 'просто', 'теперь'}:
-            return None
-
-        known = self._creator_names()
-        if alias.lower() in known or alias.lower() == (self.preferred_name or '').lower():
-            self.preferred_name = alias
-            self._sync_creator_identity_files()
-            if lang == 'ru':
-                return f'Хорошо, буду звать тебя {alias}.'
-            return f'Alright, I will call you {alias}.'
-
-        self.pending_rename = {'candidate': alias}
-        if lang == 'ru':
-            return f'«{alias}» — это твоё новое имя? Запомнить его и дальше звать тебя так?'
-        return f'Is «{alias}» your new name? Should I remember it and call you that?'
+        return self.profiles.handle_add_alias(text, lang)
 
 
     def _handle_rename_confirm(self, text: str, lang: str) -> str | None:
@@ -558,87 +488,24 @@ class Assistant:
         Ответ на вопрос про новое имя.
         """
 
-        if not self.pending_rename:
-            return None
-
-        low = text.lower().strip()
-        candidate = self.pending_rename.get('candidate')
-        yes = any(p in low for p in [
-            'да', 'ага', 'угу', 'конечно', 'запомни', 'давай', 'хорошо', 'ок', 'yes',
-        ])
-        no = any(p in low for p in [
-            'нет', 'не надо', 'не нужно', 'отмена', 'не запоминай', 'no',
-        ])
-
-        if not yes and not no:
-            if lang == 'ru':
-                return 'Ответь, пожалуйста: запомнить это имя (да) или нет?'
-            return 'Please answer yes or no: should I remember this name?'
-
-        self.pending_rename = None
-
-        if no:
-            if lang == 'ru':
-                return 'Хорошо, ничего не меняю.'
-            return 'Okay, I will not change anything.'
-
-        if not self.creator_aliases:
-            self.creator_aliases = []
-        if candidate.lower() not in {a.lower() for a in self.creator_aliases}:
-            self.creator_aliases.append(candidate)
-
-        canonical = self.canonical_creator_name()
-        info = self.known_users.setdefault(
-            canonical, {'status': 'creator', 'relations': {}, 'aliases': []}
-        )
-        al = info.setdefault('aliases', [])
-        if candidate not in al and candidate.lower() != canonical.lower():
-            al.append(candidate)
-
-        self.preferred_name = candidate
-        self._sync_creator_identity_files()
-
-        if lang == 'ru':
-            return f'Запомнил. Теперь буду звать тебя {candidate}.'
-        return f'Saved. I will call you {candidate} from now on.'
-
-
-    def _sync_creator_identity_files(self) -> None:
-        """
-        Сохранение preferred/aliases в statuses и persona для создателя.
-        """
-
-        self.save_user_statuses()
-        if not isinstance(self.persona, dict):
-            return
-        self.persona['creator_aliases'] = list(
-            dict.fromkeys(
-                [self.canonical_creator_name()]
-                + list(self.creator_aliases or [])
-                + list(self.persona.get('creator_aliases') or [])
-            )
-        )
-        pref = self.preferred_name or self.canonical_creator_name()
-        self.persona['address_creator_as'] = pref
-        try:
-            with open('data/persona.json', 'w', encoding='utf-8') as f:
-                json.dump(self.persona, f, ensure_ascii=False, indent=2)
-        except IOError as e:
-            error_logger.error(f'Ошибка сохранения persona: {e}')
+        return self.profiles.handle_rename_confirm(text, lang)
 
 
     def is_creator_name(self, name: str | None) -> bool:
+        if self.profiles is not None:
+            return self.profiles.is_creator_name(name)
         if not name:
             return False
-        return name.strip().lower() in self._creator_names()
+        low = name.strip().lower()
+        if self.creator_name and low == self.creator_name.lower():
+            return True
+        return low in {a.lower() for a in (self.creator_aliases or [])}
 
 
     def canonical_creator_name(self) -> str:
-        return (
-                self.creator_name
-                or (self.persona or {}).get('creator')
-                or 'Создатель'
-        )
+        if self.profiles is not None:
+            return self.profiles.canonical_creator_name()
+        return self.creator_name or 'Создатель'
 
 
     def _resolve_to_canonical_user(self, name: str) -> str:
@@ -646,9 +513,7 @@ class Assistant:
         Если имя — алиас создателя, вернуть каноническое имя создателя.
         """
 
-        if self.is_creator_name(name):
-            return self.canonical_creator_name()
-        return name
+        return self.profiles.resolve_to_canonical_user(name)
 
 
     @staticmethod
@@ -1139,8 +1004,9 @@ class Assistant:
                     self.auth.open_session(name, 'creator')
                     self.pending_auth = False
                     assistant_logger.info(f'Сессия создателя открыта: {name}')
+                    call_as = self.address_name()
                     response = (
-                        f'Фраза верная. Приветствую, {name}! '
+                        f'Фраза верная. Приветствую, {call_as}! '
                         f'Полный доступ открыт.'
                     )
                     dialog_logger.info(f'🤖 {response}')

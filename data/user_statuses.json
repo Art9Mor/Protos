@@ -7,7 +7,8 @@
     "Локи": "user",
     "Бильбо Бэгинс": "user",
     "Ра": "user",
-    "Сэт": "user"
+    "Сэт": "user",
+    "Гильотина": "user"
   },
   "creator_name": "Артём",
   "creator_aliases": [
@@ -19,7 +20,7 @@
     "Малефикус"
   ],
   "owner_name": null,
-  "preferred_name": "Амшегар",
+  "preferred_name": "Малефикус",
   "known_users": {
     "Артём": {
       "status": "creator",
@@ -100,6 +101,16 @@
       "relations": {},
       "salt": "c3caa636e764a77b7b4615341182b5e8",
       "password_hash": "02d4fe8821ec2100469917878f343bfd81914fd645347bec1ab5a7d54d6a42b3",
+      "aliases": [],
+      "preferred_name": null,
+      "logged_in": false
+    },
+    "Гильотина": {
+      "id": "b00cd738",
+      "status": "user",
+      "relations": {},
+      "salt": "5a42a248a08ee26888a567d362125c36",
+      "password_hash": "4ec27ace5fe763d2531902ef53c8eb467c3d395076c4686b417994f6c2ed821d",
       "aliases": [],
       "preferred_name": null,
       "logged_in": false

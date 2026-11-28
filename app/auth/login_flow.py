@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 
 from app.utils.logger import assistant_logger, debug_logger
+from app.utils.yes_no import parse_yes_no
 
 if TYPE_CHECKING:
     from app.interface.assistant import Assistant
@@ -71,9 +72,13 @@ class LoginFlow:
                     or low_full in ('i am the creator', 'i am creator')
             ):
                 creator = a.creator_name or (
-                    a.canonical_creator_name()
-                    if hasattr(a, 'canonical_creator_name')
-                    else None
+                    a.profiles.canonical_creator_name()
+                    if getattr(a, 'profiles', None)
+                    else (
+                        a.canonical_creator_name()
+                        if hasattr(a, 'canonical_creator_name')
+                        else None
+                    )
                 )
                 if not creator:
                     return (
@@ -190,20 +195,22 @@ class LoginFlow:
             return self.auth.register_owner(name, text, lang)
 
         if step == 'register_confirm':
-            if any(w in low for w in ('да', 'yes', 'ага', 'регистрируй')):
+            answer = parse_yes_no(text)
+            if answer == 'yes':
                 a.pending_login = {
                     'step': 'register_password',
                     'name': name,
                     'status': 'user',
                 }
                 return 'Придумайте пароль для входа.'
-            if any(w in low for w in ('нет', 'no', 'не надо')):
+            if answer == 'no':
                 a.pending_login = None
                 return '__SHUTDOWN__Хорошо. До встречи!'
-            return 'Ответьте «да» (зарегистрировать) или «нет» (выйти).'
+            return 'Зарегистрировать? (Да/Нет)'
 
         if step == 'confirm_existing':
-            if any(w in low for w in ('да', 'yes', 'это я')):
+            answer = parse_yes_no(text)
+            if answer == 'yes':
                 status = (
                         info.get('status')
                         or a.known_users.get(name, {}).get('status', 'user')
@@ -214,10 +221,10 @@ class LoginFlow:
                     'status': status,
                 }
                 return self.login_after_status(name, status, lang)
-            if any(w in low for w in ('нет', 'no', 'новый')):
+            if answer == 'no':
                 a.pending_login = {'step': 'register_confirm', 'name': name}
-                return f'Зарегистрировать нового пользователя «{name}»? Да / нет.'
-            return 'Ответьте «да» (это я) или «нет» (я другой человек).'
+                return f'Зарегистрировать нового пользователя «{name}»? (Да/Нет)'
+            return 'Это вы? (Да/Нет)'
 
         a.pending_login = {'step': 'ask_name'}
         return 'Повторная идентификация: Назовите Ваше имя...'
@@ -238,7 +245,14 @@ class LoginFlow:
             assistant_logger.info(f'Login: запрос секретной фразы для {name}')
             return self.auth.request_auth(lang)
 
-        rec = a.known_users.get(name) or a.known_users.get(name.capitalize())
+        rec = None
+        if getattr(a, 'profiles', None):
+            resolved = a.profiles.resolve_to_canonical_user(name)
+            rec = a.known_users.get(resolved)
+            if rec is not None:
+                name = resolved
+        if rec is None:
+            rec = a.known_users.get(name) or a.known_users.get(name.capitalize())
         if rec is None:
             for k, v in a.known_users.items():
                 if k.lower() == name.lower():

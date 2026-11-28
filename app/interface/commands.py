@@ -13,6 +13,7 @@ from ..utils.logger import (
     memory_logger,
     training_logger,
 )
+from ..utils.yes_no import parse_yes_no
 
 if TYPE_CHECKING:
     from .assistant import Assistant
@@ -635,25 +636,6 @@ class CommandHandler:
         )
 
 
-    @staticmethod
-    def _parse_yes_no(text: str) -> str | None:
-        """
-        'yes' | 'no' | None (не распознано).
-        """
-
-        t = (text or '').lower().strip()
-        t = re.sub(r'[.!?…]+$', '', t).strip()
-        if t in ('д', 'да', 'y', 'yes', 'ага', 'угу', 'ok', 'ок', 'удали', 'подтверждаю'):
-            return 'yes'
-        if t in ('н', 'нет', 'n', 'no', 'отмена', 'cancel', 'отменить'):
-            return 'no'
-        if re.search(r'(^|[^\wа-яё])да([^\wа-яё]|$)', t):
-            return 'yes'
-        if re.search(r'(^|[^\wа-яё])(нет|отмена)([^\wа-яё]|$)', t):
-            return 'no'
-        return None
-
-
     def confirm_delete(self, user_input: str, lang: str = 'ru') -> str:
         """
         Ответ на запрос удаления: да / нет / отмена (д/н, y/n).
@@ -664,7 +646,7 @@ class CommandHandler:
         key = info.get('key')
         status = info.get('status', 'user')
 
-        answer = self._parse_yes_no(user_input)
+        answer = parse_yes_no(user_input)
 
         if answer == 'yes':
             if not key or key not in assistant.known_users:
@@ -899,8 +881,13 @@ class CommandHandler:
             name = assistant.canonical_creator_name()
         assistant.apply_status(name, 'creator')
         assistant.auth.open_session(name, 'creator')
+        assistant.pending_auth = False
         assistant_logger.info(f'Сессия создателя открыта: {name}')
-        return f'Phrase OK. Hello, {name}! / Фраза верная. Доступ разрешён.'
+        call_as = assistant.address_name()
+        return (
+            f'Phrase OK. Hello, {call_as}! / '
+            f'Фраза верная. Приветствую, {call_as}! Доступ разрешён.'
+        )
 
 
     def _cmd_set_secret(self, arguments: list[str]) -> str:

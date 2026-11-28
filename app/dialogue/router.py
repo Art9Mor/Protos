@@ -23,6 +23,13 @@ class ResponseRouter:
         'привет', 'приветствую', 'здравствуй', 'здарова', 'добрый',
         'hello', 'hi', 'пиривет', 'приветик',
     )
+    THANKS = (
+        'спасибо', 'благодарю', 'спасиб', 'thanks', 'thank you', 'thx',
+    )
+    WELCOME = (
+        'пожалуйста', 'не за что', 'на здоровье',
+        'you\'re welcome', 'you are welcome',
+    )
     ASK_NAME = (
         'как тебя зовут', 'как тебя звать', 'твоё имя', 'твое имя',
         'what is your name', 'your name',
@@ -40,6 +47,7 @@ class ResponseRouter:
     ASK_COMMANDS = (
         'какие команды', 'список команд', 'что ты умеешь', 'твои команды',
     )
+
 
     def __init__(self, assistant: Assistant) -> None:
         self.assistant = assistant
@@ -75,7 +83,7 @@ class ResponseRouter:
         return True
 
 
-    def greeting(self, lang: str='ru') -> str:
+    def greeting(self, lang: str = 'ru') -> str:
         """
         Приветствие для открытой сессии или запрос имени.
         """
@@ -105,6 +113,38 @@ class ResponseRouter:
         return any(p in text for p in phrases)
 
 
+    def _persona_line(self, *keys: str, default: str = '') -> str:
+        """
+        Строка из PersonaStore / persona dict.
+        Поддерживает name, identity, description, directive.
+        """
+
+        a = self.assistant
+        store = getattr(a, 'persona_store', None)
+
+        if store is not None:
+            for key in keys:
+                if key in ('name', 'full_name'):
+                    val = store.name
+                elif key in ('identity', 'description'):
+                    val = store.description
+                elif key == 'directive':
+                    val = store.directive
+                else:
+                    val = None
+                if val:
+                    return str(val).strip()
+
+        persona = getattr(a, 'persona', None) or {}
+        if isinstance(persona, dict):
+            for key in keys:
+                for candidate in (key, 'identity' if key == 'description' else key):
+                    val = persona.get(candidate)
+                    if val:
+                        return str(val).strip()
+        return default
+
+
     def route(self, user_input: str, context: list[str], lang: str) -> str:
         """
         Главный маршрут естественного ответа.
@@ -121,6 +161,19 @@ class ResponseRouter:
             name = a.address_name()
             msg = f'__SHUTDOWN__До встречи, {name}!' if name else '__SHUTDOWN__До встречи!'
             return self.answer(msg, 'farewell')
+
+        # --- благодпрность ---
+        if self._contains_any(user_lower, self.THANKS):
+            debug_logger.debug('Благодарность')
+            if lang == 'ru':
+                return self.answer('Пожалуйста. Рад помочь.', 'courtesy')
+            return self.answer("You're welcome.", 'courtesy')
+
+        if self._contains_any(user_lower, self.WELCOME):
+            debug_logger.debug('Ответ на благодарность')
+            if lang == 'ru':
+                return self.answer('Хорошо.', 'courtesy')
+            return self.answer('Okay.', 'courtesy')
 
         # --- только LSTM ---
         if getattr(a, 'gen_only', False):
@@ -153,34 +206,38 @@ class ResponseRouter:
 
             if ask_name and ask_who:
                 debug_logger.debug('Вопрос "кто ты" + "как зовут"')
+                identity = self._persona_line(
+                    'identity', 'description',
+                    default=(
+                        'Я Протос — искусственный интеллект. '
+                        'Я учусь понимать язык и помогать людям.'
+                    ),
+                )
+                name = self._persona_line('name', default='Протос')
                 if lang == 'ru':
                     return self.answer(
-                        'Я Протос — искусственный интеллект. '
-                        'Меня зовут Протос. Я учусь понимать язык и помогать людям.',
+                        f'{identity} Меня зовут {name}.',
                         'persona',
                     )
-                return self.answer(
-                    "I'm Protos — an artificial intelligence. My name is Protos.",
-                    'persona',
-                )
+                return self.answer(f"I'm {name}. {identity}", 'persona')
 
             if ask_name:
                 debug_logger.debug('Вопрос "как тебя зовут"')
+                name = self._persona_line('name', default='Протос')
                 if lang == 'ru':
-                    return self.answer('Меня зовут Протос.', 'persona')
-                return self.answer('My name is Protos.', 'persona')
+                    return self.answer(f'Меня зовут {name}.', 'persona')
+                return self.answer(f'My name is {name}.', 'persona')
 
             if ask_who:
                 debug_logger.debug('Вопрос о Протосе')
-                if lang == 'ru':
-                    return self.answer(
-                        'Я Протос — искусственный интеллект. '
-                        'Я учусь понимать язык и помогать людям.',
-                        'persona',
-                    )
                 return self.answer(
-                    "I'm Protos — an artificial intelligence. "
-                    "I'm learning language and how to help people.",
+                    self._persona_line(
+                        'identity', 'description',
+                        default=(
+                            'Я Протос — искусственный интеллект. '
+                            'Я учусь понимать язык и помогать людям.'
+                        ),
+                    ),
                     'persona',
                 )
 
@@ -223,16 +280,17 @@ class ResponseRouter:
 
         if self._contains_any(user_lower, self.ASK_DIRECTIVE):
             debug_logger.debug('Вопрос о цели/директиве')
-            if lang == 'ru':
-                return self.answer(
+            text = self._persona_line(
+                'directive',
+                default=(
                     'Моя главная задача — учиться понимать язык, '
-                    'помнить важный контекст и помогать тебе.',
-                    'persona',
-                )
-            return self.answer(
-                'My main goal is to learn language, keep useful context, and help you.',
-                'persona',
+                    'помнить важный контекст и помогать тебе.'
+                    if lang == 'ru'
+                    else
+                    'My main goal is to learn language, keep useful context, and help you.'
+                ),
             )
+            return self.answer(text, 'persona')
 
         if self._contains_any(user_lower, self.ASK_COMMANDS):
             debug_logger.debug('Запрос списка команд')
