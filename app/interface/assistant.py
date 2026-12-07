@@ -9,6 +9,7 @@ from ..auth.service import AuthService
 from ..cognition.thought_processor import ThoughtProcessor
 from ..dialogue.qa_matcher import QAMatcher
 from ..dialogue.router import ResponseRouter
+from ..dialogue.teach import TeachCoach
 from ..knowledge.facts import FactsStore
 from ..knowledge.persona import PersonaStore
 from ..memory.context import ContextMemory
@@ -194,6 +195,9 @@ class Assistant:
 
         # Роутер диалогов
         self.router = ResponseRouter(self)
+
+        # Обучение
+        self.teach = TeachCoach(self)
 
         debug_logger.debug('Инициализация Assistant завершена')
         main_logger.success('Ассистент инициализирован')
@@ -516,68 +520,12 @@ class Assistant:
         return self.profiles.resolve_to_canonical_user(name)
 
 
-    @staticmethod
-    def _wants_to_teach(text: str) -> bool:
-        """
-        Явная просьба записать знание в память Протоса.
-        """
-
-        t = text.lower().strip()
-        t = re.sub(r'[.!?…]+$', '', t).strip()
-        triggers = (
-            'запомни',
-            'запомни это',
-            'выучи',
-            'изучи',
-            'запиши',
-            'запиши это',
-            'добавь знание',
-            'это знание',
-            'remember',
-            'remember this',
-        )
-        return any(
-            t == tr or t.startswith(tr + ' ') or t.startswith(tr + ':')
-            for tr in triggers
-        )
-
-
-    @staticmethod
-    def _wants_to_be_asked(text: str) -> bool:
-        """
-        Прямая просьба задать вопрос / поучиться.
-        """
-
-        t = text.lower()
-        triggers = [
-            'задай вопрос', 'задайте вопрос', 'спроси меня', 'спросите меня',
-            'давай поучимся', 'давайте поучимся', 'поучимся',
-            'проверь меня', 'хочу поучиться', 'задавай вопросы',
-        ]
-        return any(p in t for p in triggers)
-
-
     def find_unknown_word(self, text: str) -> str | None:
         """
         Ищет слово, которого нет в словаре модели (грубый эвристический сигнал «не понял»).
         """
-        if not self.learning_manager or not self.text_processor.word_to_idx:
-            return None
 
-        stop = {
-            'и', 'в', 'на', 'с', 'по', 'для', 'не', 'что', 'это', 'как', 'а', 'но',
-            'я', 'ты', 'он', 'она', 'мы', 'вы', 'они', 'же', 'ли', 'бы', 'к', 'у',
-            'из', 'о', 'об', 'от', 'до', 'за', 'при', 'или', 'да', 'нет', 'то',
-            'меня', 'мне', 'меня', 'тебя', 'вам', 'нас', 'их', 'его', 'её', 'ее',
-        }
-        tokens = re.findall(r'[а-яёa-z]{4,}', text.lower())
-        vocab = self.text_processor.word_to_idx
-        for w in tokens:
-            if w in stop:
-                continue
-            if w not in vocab and w.capitalize() not in vocab:
-                return w
-        return None
+        return self.teach.find_unknown_word(text)
 
 
     def make_teach_question(self, kind: str, word: str | None = None) -> str:
@@ -585,144 +533,7 @@ class Assistant:
         Формулирует вопрос Протоса.
         """
 
-        self.pending_teach = {'type': kind, 'prompt': word or ''}
-
-        if kind == 'unknown_word' and word:
-            return (
-                f'Я пока не уверен, что значит «{word}». '
-                f'Объясни коротко своими словами?'
-            )
-
-        candidates = [
-            'Объясни одним предложением, что такое обучение с учителем.',
-            'Чем слово отличается от токена в нейросети?',
-            'Зачем нужна память в диалоге?',
-            'Что такое переобучение простыми словами?',
-        ]
-
-
-        def already_answered(question: str) -> bool:
-            qn = self._normalize_question(question)
-            for pair in self.qa_pairs:
-                pq = self._normalize_question(pair.get('question', ''))
-                ans = (pair.get('answer') or '').strip()
-                if not ans or len(ans) < 15:
-                    continue
-
-                bad = ['уже отвечал', 'не знаю', 'расскажи подробнее', 'спасибо, запомнил']
-                if any(b in ans.lower() for b in bad):
-                    continue
-                if pq == qn or self._qa_similarity(question, pair.get('question', '')) >= 0.6:
-                    return True
-            return False
-
-
-        pool = [q for q in candidates if not already_answered(q)]
-        if not pool:
-            self.pending_teach = None
-            return (
-                'Пока нечего спрашивать — на базовые темы ответы уже есть. '
-                'Можешь сам что-то объяснить, или скажи «задай вопрос» позже.'
-            )
-
-        import random
-        q = random.choice(pool)
-        self.pending_teach['prompt'] = q
-        return f'Хорошо, давай поучимся.\n{q}'
-
-
-    def _handle_teach_answer(self, user_input: str) -> str:
-        """
-        Ответ пользователя в режиме записи знания (урок / unknown_word / вопрос Протоса).
-        """
-
-        text = (user_input or '').strip()
-        info = self.pending_teach or {}
-        kind = info.get('type', 'user_request')
-        prompt = info.get('prompt', '')
-
-        if self._is_teach_exit(text):
-            self.pending_teach = None
-            return 'Заапись отменена. Если захочешь продолжить - скажи «запомни» или «давай поучимся».'
-
-        if self.user_role not in ('creator', 'owner'):
-            self.pending_teach = None
-            return 'Доступ запрещён.\nЗаписывать знания в мою базу могут только создатель или владелец.'
-
-        if kind == 'explicit_qa':
-            pair = self._parse_teach_pair(text)
-            if not pair:
-                return (
-                    'Не разобрал пару. Формат:\n'
-                    'Вопрос: …\nОтвет: …\n'
-                    'Или «отмена».'
-                )
-            q, a = pair
-            self.pending_teach = None
-            self.add_qa_pair(q, a, source='teach')
-            if self.learning_manager:
-                self.learning_manager.learn_from_text(
-                    f'Вопрос: {q}\nОтвет: {a}',
-                    source='teach',
-                )
-            return f'Запомнил.\nВопрос: {q}\nОтвет: {a}'
-
-        if self._is_teach_reject(text):
-            return self.make_teach_question('user_request')
-
-        if len(text) < 5:
-            return 'Слишком короткий ответ. Чуть разверни или скажи «пропусти» / «хватит».'
-
-        self.pending_teach = None
-
-        if kind == 'unknown_word' and prompt:
-            pair = f'Слово: {prompt}\nЗначение: {text}'
-            if self.learning_manager:
-                self.learning_manager.learn_from_text(pair, source='teach_dialog')
-            self.add_qa_pair(f'что значит {prompt}', text, source='teach')
-            return 'Запомнил значение слова.'
-
-        if prompt:
-            if self.learning_manager:
-                self.learning_manager.learn_from_text(
-                    f'Вопрос: {prompt}\nОтвет: {text}',
-                    source='teach_dialog',
-                )
-            self.add_qa_pair(prompt, text, source='teach')
-            return 'Спасибо, запомнил. Так я становлюсь чуть понятливее.'
-
-        return 'Не понял, что сохранять. Скажи «запомни» и пришли пару Вопрос/Ответ.'
-
-
-    @staticmethod
-    def _is_teach_exit(text: str) -> bool:
-        """
-        Пользователь хочет закончить учебные вопросы.
-        """
-
-        low = text.lower().strip()
-        exits = [
-            'хватит', 'достаточно', 'стоп', 'не надо', 'не нужно',
-            'хватит вопросов', 'без вопросов', 'потом', 'не сейчас',
-            'закончим', 'стоп учиться', 'не хочу учиться',
-        ]
-        return any(p in low for p in exits)
-
-
-    @staticmethod
-    def _is_teach_reject(text: str) -> bool:
-        """
-        Отказ / «уже было» / просьба другого вопроса — не сохранять как ответ.
-        """
-
-        low = text.lower().strip()
-        rejects = [
-            'уже отвечал', 'уже отвечалa', 'уже задавал', 'уже спрашивал',
-            'другой вопрос', 'задавай другой', 'следующий вопрос',
-            'не знаю', 'пропусти', 'не хочу отвечать',
-            'этот вопрос', 'на этот вопрос',
-        ]
-        return any(p in low for p in rejects)
+        return self.teach.make_question(kind, word)
 
 
     def save_user_statuses(self) -> None:
@@ -1129,9 +940,9 @@ class Assistant:
                     'shutdown': shutdown,
                 }
 
-            # 4. Ответ на учебный вопрос Протоса
+            # 4. Ответ на учебный вопрос / ожидание пары Вопрос–Ответ
             if getattr(self, 'pending_teach', None) is not None:
-                response = self._handle_teach_answer(user_input)
+                response = self.teach.handle_answer(user_input)
                 dialog_logger.info(f'🤖 {response}')
                 return {
                     'response': response,
@@ -1139,25 +950,17 @@ class Assistant:
                     'memory_size': len(self.memory),
                     'is_learning': self.is_learning,
                     'user_role': self.user_role,
-                    'current_user': self.current_speaker
+                    'current_user': self.current_speaker,
                 }
 
-            # 4.1 Явный урок для Протоса
-            if self._wants_to_teach(user_input):
-
+            # 4.1 Явный урок («запомни», «выучи», …)
+            if self.teach.wants_to_teach(user_input):
                 if self.user_role not in ('creator', 'owner'):
-                    response = 'Записывать знания в мою базу может только создатель (или владелец).'
-                    dialog_logger.info(f'🤖 {response}')
-                    return {
-                        'response': response,
-                        'language': lang,
-                        'memory_size': len(self.memory),
-                        'is_learning': self.is_learning,
-                        'user_role': self.user_role,
-                        'current_user': self.current_speaker,
-                    }
-
-                response = self._start_teach_lesson(user_input, lang)
+                    response = (
+                        'Записывать знания в мою базу могут только создатель или владелец.'
+                    )
+                else:
+                    response = self.teach.start_explicit_lesson(user_input, lang)
                 dialog_logger.info(f'🤖 {response}')
                 return {
                     'response': response,
@@ -1169,8 +972,8 @@ class Assistant:
                 }
 
             # 5. Просьба «задай вопрос / поучимся»
-            if self._wants_to_be_asked(user_input):
-                response = self.make_teach_question('user_request')
+            if self.teach.wants_to_be_asked(user_input):
+                response = self.teach.make_question('user_request')
                 dialog_logger.info(f'🤖 {response}')
                 return {
                     'response': response,
@@ -1178,7 +981,7 @@ class Assistant:
                     'memory_size': len(self.memory),
                     'is_learning': self.is_learning,
                     'user_role': self.user_role,
-                    'current_user': self.current_speaker
+                    'current_user': self.current_speaker,
                 }
 
             # 6. Представление
@@ -1210,13 +1013,14 @@ class Assistant:
                         'current_user': self.current_speaker
                     }
 
-            # 8. Определение говорящего
-            speaker = self._identify_speaker(user_input)
-            if speaker:
-                debug_logger.debug(f'Определен говорящий: {speaker}')
-                self.current_speaker = speaker
-                self.user_name = speaker
-                assistant_logger.debug(f'Определен говорящий: {speaker}')
+            # 8. Определение говорящего (только если сессия ещё не открыта)
+            if not getattr(self, 'session_authenticated', False):
+                speaker = self._identify_speaker(user_input)
+                if speaker:
+                    debug_logger.debug(f'Определен говорящий: {speaker}')
+                    self.current_speaker = speaker
+                    self.user_name = speaker
+                    assistant_logger.debug(f'Определен говорящий: {speaker}')
 
             # 9. Пользователь ещё не известен
             if self.current_speaker is None and self.user_name is None:
@@ -1345,62 +1149,6 @@ class Assistant:
         except Exception as e:
             error_logger.exception(f'Ошибка обработки ввода: {e}')
             raise
-
-
-    def _start_teach_lesson(self, user_input: str, lang: str) -> str:
-        """
-        Старт записи знания.
-        """
-
-        pair = self._parse_teach_pair(user_input)
-        if pair:
-            q, a = pair
-            self.add_qa_pair(q, a, source='teach')
-            if self.learning_manager:
-                self.learning_manager.learn_from_text(
-                    f'Вопрос: {q}\nОтвет: {a}' if lang == 'ru'
-                    else f'Question: {q}\nAnswer: {a}',
-                    source='teach',
-                )
-            self.pending_teach = None
-            if lang == 'ru':
-                return f'Запомнил.\nВопрос: {q}\nОтвет: {a}'
-            return f'Saved.\nQuestion: {q}\nAnswer: {a}'
-
-        self.pending_teach = {'type': 'explicit_qa', 'step': 'await_pair'}
-        if lang == 'ru':
-            return (
-                'Хорошо, записываю.\n'
-                'Пришли в одном сообщении:\n'
-                'Вопрос: …\nОтвет: …\n'
-                'Или «отмена».'
-            )
-        return (
-            'Alright, I will record it.\n'
-            'Send in one message:\n'
-            'Question: …\nAnswer: …\n'
-            "Or 'cancel'."
-        )
-
-
-    @staticmethod
-    def _parse_teach_pair(text: str) -> tuple[str, str] | None:
-        """
-        Извлечение вопроса и ответа из текста урока.
-        """
-
-        m = re.search(
-            r'(?:вопрос|question)\s*:\s*(.+?)\s*(?:ответ|answer)\s*:\s*(.+)',
-            text,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        if not m:
-            return None
-        q = m.group(1).strip().strip(' \n')
-        a = m.group(2).strip().strip(' \n')
-        if len(q) < 2 or len(a) < 2:
-            return None
-        return q, a
 
 
     @staticmethod
@@ -1778,20 +1526,16 @@ class Assistant:
         """
         Определение говорящего по контексту.
         """
-        low = text.lower()
 
-        for alias in self._creator_names():
-            if alias and alias in low:
-                canonical = self.canonical_creator_name()
-                debug_logger.debug(f'Говорящий (создатель/алиас): {canonical}')
-                return canonical
-
-        for user in self.known_users.keys():
-            if user.lower() in low:
-                resolved = self._resolve_to_canonical_user(user)
-                debug_logger.debug(f'Говорящий определен по контексту: {resolved}')
-                return resolved
-
+        low = (text or '').lower()
+        names = sorted(self.known_users.keys(), key=lambda n: len(n), reverse=True)
+        for user in names:
+            u = user.lower().strip()
+            if len(u) < 3:
+                continue
+            if re.search(rf'(?<!\w){re.escape(u)}(?!\w)', low, flags=re.IGNORECASE):
+                debug_logger.debug(f'Говорящий по тексту: {user}')
+                return user
         return self.current_speaker
 
 
